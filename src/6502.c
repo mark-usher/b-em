@@ -1,3 +1,4 @@
+#define _DEBUG
 /*B-em v2.2 by Tom Walker
   6502/65c02 host CPU emulation*/
 
@@ -29,6 +30,7 @@
 #include "vdfs.h"
 #include "video.h"
 #include "wd1770.h"
+#include "econet.h"
 
 static int dbg_core6502 = 0;
 
@@ -457,12 +459,26 @@ static uint32_t do_readmem(uint32_t addr)
                 return serial_read((uint16_t)addr);
 
         case 0xFE18:
-        case 0xFE1C:
                 if (MASTER)
-                        return adc_read((uint16_t)addr);
+                    return adc_read((uint16_t)addr);
+                else if (EconetEnabled) {
+                    EconetNMIenabled = false;
+                    return econet_read_station();
+                }
                 else
                     return mmccard_read();
-                break;
+        case 0xFE1C:
+                if (MASTER)
+                    return adc_read((uint16_t)addr);
+                else
+                    return mmccard_read();
+
+        case 0xFE20:
+            if (!MASTER) {
+                EconetNMIenabled = true;
+                log_debug("6502: econet NMI enabled");
+            }
+            break;
 
         case 0xFE24:
         case 0xFE28:
@@ -480,8 +496,15 @@ static uint32_t do_readmem(uint32_t addr)
                         return acccon;
                 break;
 
+        case 0xFE38:
+            if (MASTER)
+                EconetNMIenabled = false;
+            break;
+
         case 0xFE3C:
-            if (integra)
+            if (MASTER && EconetEnabled)
+                EconetNMIenabled = true;
+            else if (integra)
                 return cmos_read_data_integra();
             break;
 
@@ -525,6 +548,17 @@ static uint32_t do_readmem(uint32_t addr)
                     return wd1770_read((uint16_t)addr);
             }
             break;
+
+        case 0xFEA0:
+        case 0xFEA4:
+        case 0xFEA8:
+        case 0xFEAC:
+        case 0xFEB0:
+        case 0xFEB4:
+        case 0xFEB8:
+        case 0xFEBC:
+            if (EconetEnabled)
+                return econet_read_register(addr);
 
         case 0xFEC0:
         case 0xFEC4:
@@ -883,9 +917,17 @@ static void do_writemem(uint32_t addr, uint32_t val)
                 break;
 
         case 0xFE18:
+                if (MASTER)
+                    adc_write((uint16_t)addr, (uint8_t)val);
+                else if (EconetEnabled)
+                    EconetNMIenabled = false;
+                else
+                    mmccard_write(val);
+                break;
+
         case 0xFE1C:
                 if (MASTER)
-                        adc_write((uint16_t)addr, (uint8_t)val);
+                    adc_write((uint16_t)addr, (uint8_t)val);
                 else
                     mmccard_write(val);
                 break;
@@ -969,6 +1011,18 @@ static void do_writemem(uint32_t addr, uint32_t val)
                 default:
                     wd1770_write((uint16_t)addr, (uint8_t)val);
             }
+            break;
+
+        case 0xFEA0:
+        case 0xFEA4:
+        case 0xFEA8:
+        case 0xFEAC:
+        case 0xFEB0:
+        case 0xFEB4:
+        case 0xFEB8:
+        case 0xFEBC:
+            if (EconetEnabled)
+                econet_write_register(addr, val);
             break;
 
         case 0xFEC0:
@@ -1096,6 +1150,8 @@ static void otherstuff_poll(void) {
         if (ide_count <= 0)
             ide_callback();
     }
+    if (EconetEnabled)
+        econet_poll();
     if (adc_time) {
         adc_time--;
         if (!adc_time)
