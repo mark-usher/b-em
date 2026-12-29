@@ -1383,7 +1383,7 @@ static void econet_rx_data(void)
 
                                         case AUN_TYPE_BROADCAST:
                                             BeebRx.eh.deststn = 255;        // wasn't just for us..
-                                            BeebRx.eh.destnet = 0;  // TODO check if not net 0.. does it make a difference?
+                                            BeebRx.eh.destnet = 255;
                                             econet_rx_copy(6, RetVal);
                                             econet_set_wait4idle("Rx", "broadcast received");
                                             break;
