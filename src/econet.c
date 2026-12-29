@@ -1770,7 +1770,7 @@ static void econet_update_tail(void)
     // and then set the status bit if the line is high! (status bit stays
     // up until cpu tries to clear it) (& still stays up if cts line still high)
 
-    if (!(ADLC.control1 && ADLC_CTL2_RTS) && ADLC.cts) {
+    if (!(ADLC.control1 & ADLC_CTL1_RX_RESET) && ADLC.cts) {
         ADLC.status1 |= ADLC_STA1_NOT_CTS;     // set CTS now
     }
 
