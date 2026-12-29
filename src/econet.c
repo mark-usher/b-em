@@ -1285,7 +1285,7 @@ static void econet_rx_data(void)
                 // Read the packet
                 int sizRcvAdr = sizeof(RecvAddr);
                 if (confAUNmode) {
-                    RetVal = recvfrom(UdpSocket, (char *)EconetRx.raw, sizeof(EconetRx), 0, (SOCKADDR *) & RecvAddr, (socklen_t *)&sizRcvAdr);
+                    RetVal = recvfrom(UdpSocket, (char *)EconetRx.raw, sizeof(EconetRx.raw) + sizeof(EconetRx.buff), 0, (SOCKADDR *) & RecvAddr, (socklen_t *)&sizRcvAdr);
                     EconetRx.BytesInBuffer = RetVal;
                 }
                 else {
