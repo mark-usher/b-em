@@ -34,6 +34,10 @@
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #include <windows.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
@@ -664,6 +668,12 @@ void econet_reset(void)
         return;
     }
 #ifdef WIN32
+    // Windows reports an ICMP port unreachable, from a packet sent to a
+    // station that isn't running, as an error on the next recvfrom().
+    // That is no error on a UDP socket, so turn the report off.
+    BOOL connreset = FALSE;
+    DWORD bytes;
+    WSAIoctl(UdpSocket, SIO_UDP_CONNRESET, &connreset, sizeof(connreset), NULL, 0, &bytes, NULL, NULL);
     unsigned long one = 1;
     if (ioctlsocket(UdpSocket, FIONBIO, &one)) {
         log_error("Econet: Failed to set non-blocking mode on socket: %s", econet_socket_errstr());
@@ -1306,7 +1316,11 @@ static void econet_rx_data(void)
                         log_debug("Econet(Rx): FlagFill set - other station comms");
                     }
                 }
-                else if (RetVal == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)
+                else if (RetVal == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK
+#ifdef WIN32
+                         && WSAGetLastError() != WSAECONNRESET
+#endif
+                         )
                     log_error("Econet(Rx): Failed to receive packet: %s", econet_socket_errstr());
             }
 
