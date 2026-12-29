@@ -256,6 +256,18 @@ static unsigned long EconetListenIP = 0x0100007f;
 static SOCKET UdpSocket = INVALID_SOCKET;      // Single UDP socket.
 static bool SocketOpen = false;                // Used to flag line up and clock running
 
+/*
+ * The address and socket error of the last failed sendto(), so that a
+ * packet that keeps failing (such as a broadcast repeated on every
+ * retry) is reported once, not once per packet.
+ */
+static struct {
+    unsigned long inet_addr;
+    unsigned short port;
+    int error;
+} last_send_error;
+
+
 /* Flag Fill.
  *
  * A receiving station goes into flag fill mode while it is processing,
@@ -504,7 +516,7 @@ static void econet_read_netfile(void)
                                         while (ch && isspace(ch))
                                             ch = *EcoSep++;
                                         if (ch) {
-                                            unsigned net = strtol(EcoSep, NULL, 10);
+                                            unsigned net = strtol(EcoSep - 1, NULL, 10);  // EcoSep is one past ch
                                             log_debug("Econet: AUNmap Net %i IP %s ", net, inet_ntoa(iaddr));
                                             struct AUNTAB *entry = malloc(sizeof(struct AUNTAB));
                                             if (entry) {
@@ -544,7 +556,7 @@ static void econet_read_netfile(void)
                 log_error("Econet: unable to open AUN map %s: %s", cpath, strerror(errno));
         }
         else
-            log_error("Econet: unable to find AUN map AUNmap.cfg");
+            log_warn("Econet: unable to find AUN map AUNmap.cfg");
     }
 }
 
@@ -622,6 +634,7 @@ void econet_reset(void)
 
     FlagFillActive = false;
     EconetFlagFillTimeoutTrigger = 0;
+    memset(&last_send_error, 0, sizeof(last_send_error));
 
     // kill anything that was in use
     if (SocketOpen) {
@@ -816,6 +829,66 @@ static void econet_set_wait4idle(const char *dir, const char *reason)
     log_debug("Econet(%s): Set FWS_WAIT4IDLE (%s)", dir, reason);
 }
 
+static bool econet_is_loopback(struct in_addr addr)
+{
+    return (ntohl(addr.s_addr) >> 24) == 127;
+}
+
+static void econet_sendto(const void *buf, int len, const struct sockaddr_in *addr)
+{
+    log_debug("Econet(Tx): sending %d bytes to %s:%u", len, inet_ntoa(addr->sin_addr), (unsigned int)ntohs(addr->sin_port));
+    if (sendto(UdpSocket, (const char *)buf, len, 0, (const SOCKADDR *)addr, sizeof(*addr)) == SOCKET_ERROR) {
+        int error = (int)WSAGetLastError();
+        if (last_send_error.inet_addr == addr->sin_addr.s_addr && last_send_error.port == addr->sin_port && last_send_error.error == error)
+            log_debug("Econet(Tx): failed again to send packet to %s:%u, error %d", inet_ntoa(addr->sin_addr), (unsigned int)ntohs(addr->sin_port), error);
+        else {
+            last_send_error.inet_addr = addr->sin_addr.s_addr;
+            last_send_error.port = addr->sin_port;
+            last_send_error.error = error;
+            log_error("Econet: Failed to send packet to %s port %u, error %d", inet_ntoa(addr->sin_addr), (unsigned int)ntohs(addr->sin_port), error);
+        }
+    }
+    else if (last_send_error.inet_addr == addr->sin_addr.s_addr && last_send_error.port == addr->sin_port)
+        memset(&last_send_error, 0, sizeof(last_send_error));
+}
+
+/*
+ * Send a broadcast.  Each emulated station listens on its own port, so
+ * a broadcast to 255.255.255.255 would not reach the others: send it to
+ * every other station in econet.cfg instead.  In AUN mode, stations on
+ * the standard AUN port are reached by the real broadcast.  A station
+ * bound to the loopback address can only reach other loopback stations.
+ */
+static void econet_send_broadcast(const void *buf, int len)
+{
+    struct in_addr listen;
+    listen.s_addr = EconetListenIP;
+    bool loopback = econet_is_loopback(listen);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    int sent = 0;
+    for (struct ECOLAN *entry = networks; entry; entry = entry->next) {
+        if (entry->inet_addr.s_addr == EconetListenIP && entry->port == EconetListenPort)
+            continue;   // ourselves
+        bool send = loopback ? econet_is_loopback(entry->inet_addr) : (!confAUNmode || entry->port != 32768);
+        if (send) {
+            addr.sin_port = htons(entry->port);
+            addr.sin_addr = entry->inet_addr;
+            econet_sendto(buf, len, &addr);
+            sent++;
+        }
+    }
+    if (confAUNmode && !loopback) {
+        addr.sin_port = htons(32768);
+        addr.sin_addr.s_addr = INADDR_BROADCAST;
+        econet_sendto(buf, len, &addr);
+        sent++;
+    }
+    if (!sent)
+        log_debug("Econet(Tx): Broadcast not sent: no other stations in econet.cfg");
+}
+
 static void econet_tx_data(void)
 {
     if (ADLC.txfptr) {
@@ -843,41 +916,30 @@ static void econet_tx_data(void)
             // (or one zero byte for broadcast)
 
             struct sockaddr_in RecvAddr;
+            memset(&RecvAddr, 0, sizeof(RecvAddr));
+            RecvAddr.sin_family = AF_INET;
             bool SendMe = false;
-            int SendLen;
-            struct ECOLAN *ecoent = networks;
-            if (confAUNmode && (BeebTx.eh.deststn == 255 || BeebTx.eh.deststn == 0)) {  // broadcast!
-                // TODO something
-                // Somewhere that I cannot now find suggested that
-                // aun buffers broadcast packet, and broadcasts a simple flag. stations
-                // poll us to get the actual broadcast data ..
-                // Hmmm...
-                //
-                // ok, just send it to the local broadcast address.
-                // TODO lookup destnet in aunnet() and use proper ip address!
-                RecvAddr.sin_family = AF_INET;
-                RecvAddr.sin_port = htons(32768);
-                RecvAddr.sin_addr.s_addr = INADDR_BROADCAST;    //((EconetListenIP & 0x00FFFFFF) | 0xFF000000) ;
-                SendMe = true;
-            }
+            int SendLen = 0;
+            const bool Broadcast = BeebTx.eh.deststn == 255 || BeebTx.eh.deststn == 0;
+            struct ECOLAN *ecoent = NULL;
+            if (Broadcast)
+                SendMe = true;  // sent by econet_send_broadcast()
             else {
-                do {
-                    // does the packet match this network table entry?
-    //                          SendMe = false;
-    //                          // check for 0.stn and mynet.stn.
-                    // aunnet wont be populted if not in aun mode, but we don't need to not check
-                    // it because it won't matter..
+                // aunnet wont be populated if not in aun mode, but we don't need to not check
+                // it because it won't matter..
+                for (ecoent = networks; ecoent; ecoent = ecoent->next) {
                     if (ecoent->station == (unsigned int)(BeebTx.eh.deststn) &&
-                       (ecoent->network == (unsigned int)(BeebTx.eh.destnet) || (myaunnet && ecoent->network == myaunnet->network))) {
-                        SendMe = true;
+                       (ecoent->network == (unsigned int)(BeebTx.eh.destnet) || (myaunnet && ecoent->network == myaunnet->network)))
                         break;
-                    }
-                    ecoent = ecoent->next;
-                } while (ecoent);
+                }
                 // guess address if not found in table
-                if (!SendMe && confSTRICT) {    // didn't find it and allowed to guess
+                if (!ecoent && confSTRICT && myaunnet) {    // didn't find it and allowed to guess
                     log_debug("Econet(Tx): Send to unknown host; make assumptions & add entry!");
-                    if (BeebTx.eh.destnet == 0 || BeebTx.eh.destnet == myaunnet->network) {
+                    bool known = BeebTx.eh.destnet == 0 || BeebTx.eh.destnet == myaunnet->network;
+                    for (struct AUNTAB *aunent = aunnet; aunent && !known; aunent = aunent->next)
+                        if (aunent->network == BeebTx.eh.destnet)
+                            known = true;
+                    if (known) {
                         ecoent = malloc(sizeof(struct ECOLAN));
                         if (ecoent) {
                             ecoent->next = networks;
@@ -886,35 +948,18 @@ static void econet_tx_data(void)
                             ecoent->network = BeebTx.eh.destnet;
                             ecoent->station = BeebTx.eh.deststn;
                             networks = ecoent;
-                            SendMe = true;
                         }
                         else
                             log_error("econet: out of memory for network table");
                     }
-                    else {
-                        for (struct AUNTAB *aunent = aunnet; aunent; aunent = aunent->next) {
-                            if (aunent->network == BeebTx.eh.destnet) {
-                                ecoent = malloc(sizeof(struct ECOLAN));
-                                if (ecoent) {
-                                    ecoent->next = networks;
-                                    ecoent->inet_addr.s_addr = htonl(ntohl(myaunnet->inet_addr.s_addr) | (BeebTx.eh.deststn & 0xff));
-                                    ecoent->port = 32768;        // default AUN port
-                                    ecoent->network = BeebTx.eh.destnet;
-                                    ecoent->station = BeebTx.eh.deststn;
-                                    SendMe = true;
-                                }
-                                else
-                                    log_error("econet: out of memory for network table");
-                                break;
-                            }
-                        }
-                    }
                 }
                 if (ecoent) {
-                    RecvAddr.sin_family = AF_INET;
                     RecvAddr.sin_port = htons(ecoent->port);
                     RecvAddr.sin_addr = ecoent->inet_addr;
+                    SendMe = true;
                 }
+                else
+                    log_debug("Econet(Tx): station %u.%u not found in econet.cfg", (unsigned int)BeebTx.eh.destnet, (unsigned int)BeebTx.eh.deststn);
             }
 
             // TODO
@@ -1026,10 +1071,10 @@ static void econet_tx_data(void)
                 if (confAUNmode) {
                     log_debug("Econet(Tx): Sending an AUN packet, SendLen=%d. type=%u, port=%u, handle=%u", SendLen, EconetTx.ah.type, EconetTx.ah.port, EconetTx.ah.handle);
                     log_dump("Econet(Tx): AUN Packet: ", (uint8_t *)&EconetTx, SendLen);
-                    if (sendto(UdpSocket, (char *)&EconetTx, SendLen, 0, (SOCKADDR *) &RecvAddr, sizeof(RecvAddr)) == SOCKET_ERROR) {
-                        log_error("Econet(Tx): Failed to send packet to %02x %02x (%s:%u)",
-                                  (unsigned int)(ecoent->network), (unsigned int)ecoent->station, inet_ntoa(ecoent->inet_addr), (unsigned int)ecoent->port);
-                    }
+                    if (Broadcast)
+                        econet_send_broadcast(&EconetTx, SendLen);
+                    else
+                        econet_sendto(&EconetTx, SendLen, &RecvAddr);
                     FlagFillActive = true;
                     EconetFlagFillTimeoutTrigger = EconetCycles + EconetFlagFillTimeout;
                     log_debug("Econet(Tx): FlagFill set (packet sent)");
@@ -1037,10 +1082,10 @@ static void econet_tx_data(void)
                 else {
                     log_debug("Econet(Tx): Sending a non-AUN packet, BeebTx.Pointer=%d", BeebTx.Pointer);
                     log_dump("Econet(Tx): BeebEm Packet: ", BeebTx.buff, BeebTx.Pointer);
-                    if (sendto(UdpSocket, (char *)BeebTx.buff, BeebTx.Pointer, 0, (SOCKADDR *) &RecvAddr, sizeof(RecvAddr)) == SOCKET_ERROR) {
-                        log_error("Econet(Tx): Failed to send packet to %02x %02x (%s:%u)",
-                                  (unsigned int)(BeebTx.eh.destnet), (unsigned int)BeebTx.eh.deststn, inet_ntoa(ecoent->inet_addr), (unsigned int)ecoent->port);
-                    }
+                    if (Broadcast)
+                        econet_send_broadcast(BeebTx.buff, BeebTx.Pointer);
+                    else
+                        econet_sendto(BeebTx.buff, BeebTx.Pointer, &RecvAddr);
                     /* If we have just sent a packet then then a real peer
                      * would probably go into flag-fill.  The exception is
                      * when the just sent a data ack packet which is the
@@ -1149,10 +1194,10 @@ static void econet_rx_data(void)
                         if (!foundhost) {
                             // packet from unknown host
                             if (confLEARN) {
-                                uint8_t station = ntohl(host->inet_addr.s_addr) & 0xff;
+                                uint8_t station = ntohl(RecvAddr.sin_addr.s_addr) & 0xff;
                                 uint8_t network = 0;
                                 for (struct AUNTAB *aunent = aunnet; aunent; aunent = aunent->next) {
-                                    if (aunent->inet_addr.s_addr == RecvAddr.sin_addr.s_addr) {
+                                    if (aunent->inet_addr.s_addr == htonl(ntohl(RecvAddr.sin_addr.s_addr) & 0xffffff00)) {
                                         network = aunent->network;
                                         break;
                                     }
@@ -1178,6 +1223,7 @@ static void econet_rx_data(void)
                                         host->inet_addr = RecvAddr.sin_addr;
                                         host->station = station;
                                         host->network = network;
+                                        networks = host;
                                         log_debug("Econet(Rx): adding new entry %u:%u -> %s:%u", network, station, inet_ntoa(host->inet_addr), host->port);
                                         foundhost = true;
                                     }
