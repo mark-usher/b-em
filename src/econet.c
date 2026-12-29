@@ -208,6 +208,7 @@ static struct econetpacket BeebRx;
 static unsigned lastrxlen = 0;
 
 uint8_t BeebTxCopy[6];          // size of longeconetpacket structure
+static uint8_t AunScoutSrcStn, AunScoutSrcNet; // sender of the AUN data packet given to the Beeb as a scout
 
 /* Networking Table */
 
@@ -1271,6 +1272,8 @@ static void econet_rx_data(void)
                                         case AUN_TYPE_UNICAST:
                                             // we're assuming things here..
                                             fourwaystage = FWS_SCOUTRCVD;
+                                            AunScoutSrcStn = host->station;
+                                            AunScoutSrcNet = host->network;
                                             log_debug("Econet(Rx): Set FWS_SCOUTRCVD");
                                             BeebRx.BytesInBuffer = sizeof(BeebRx.eh);
                                             break;
@@ -1349,8 +1352,10 @@ static void econet_rx_data(void)
                         // just got a scout from the beeb, fake an acknowledgement.
                         BeebRx.eh.deststn = EconetStationNumber;
                         BeebRx.eh.destnet = 0;
-                        BeebRx.eh.srcstn = EconetTx.deststn;    // use scout's dest as source of ack.
-                        BeebRx.eh.srcnet = EconetTx.destnet;    // & inmask; //30jun
+                        // The ack comes from the station the Beeb sent the scout to, as the
+                        // Beeb addressed it (EconetTx.destnet has outmask added).
+                        BeebRx.eh.srcstn = BeebTxCopy[0];
+                        BeebRx.eh.srcnet = BeebTxCopy[1];
 
                         BeebRx.BytesInBuffer = 4;
                         BeebRx.Pointer = 0;
@@ -1364,8 +1369,9 @@ static void econet_rx_data(void)
                         BeebRx.eh.destnet = 0;
                         // BeebRx.eh.deststn = EconetRx.eh.deststn ; // 30jun
                         // BeebRx.eh.destnet = EconetRx.eh.destnet & inmask ; // 30jun was 0
-                        BeebRx.eh.srcstn = EconetTx.deststn;    //30jun dont think this is right..
-                        BeebRx.eh.srcnet = EconetTx.destnet & inmask;
+                        // The data comes from the station that sent the AUN packet.
+                        BeebRx.eh.srcstn = AunScoutSrcStn;
+                        BeebRx.eh.srcnet = AunScoutSrcNet;
                         econet_rx_copy(4, EconetRx.BytesInBuffer);
                         BeebRx.Pointer = 0;
                         fourwaystage = FWS_DATARCVD;
