@@ -61,6 +61,7 @@ typedef int SOCKET;
 #include "via.h"
 #include "sysvia.h"
 #include <ctype.h>
+#include <time.h>
 
 bool EconetEnabled;             // Enable hardware
 bool EconetNMIenabled;          // 68B54 -> NMI enabled. (IC97)
@@ -87,7 +88,10 @@ struct aunhdr {
     uint32_t handle;            // 4 byte sequence little-endian.
 };
 
-static unsigned long ec_sequence = 0; // AUN sequence.
+// AUN sequence.  Set from the time on the first reset, so that other
+// stations don't take the first packets after a restart for repeats of
+// those from the last run.
+static unsigned long ec_sequence = 0;
 
 /*
  * A finite state machine to handle the translation between AUN and
@@ -209,6 +213,34 @@ static unsigned lastrxlen = 0;
 
 uint8_t BeebTxCopy[6];          // size of longeconetpacket structure
 static uint8_t AunScoutSrcStn, AunScoutSrcNet; // sender of the AUN data packet given to the Beeb as a scout
+
+/*
+ * Repeated packets in AUN mode.
+ *
+ * When the Beeb gets no acknowledgement it sends the packet again, and
+ * the retry must have the same handle, so that the other station can
+ * tell it is a repeat.  Keep the last unicast packet sent until it is
+ * acknowledged, or until it is too late for a retry.
+ *
+ * Keep the last unicast packet from each station that the Beeb has
+ * acknowledged, so that if the other station did not see the ack and
+ * sends it again, the ack is sent again but the Beeb does not get the
+ * packet twice.
+ */
+static struct aunpacket UnackedTx;
+static bool UnackedTxValid = false;
+static unsigned long EconetRetryTrigger = 0;
+static const unsigned long EconetRetryTimeout = 31250;  // 4000000 cycles (2s)
+
+struct ACKEDPKT {
+    struct ACKEDPKT *next;
+    uint8_t station;
+    uint8_t network;
+    uint8_t port;
+    uint8_t cb;
+    uint32_t handle;
+};
+static struct ACKEDPKT *ackedpkts;
 
 /* Networking Table */
 
@@ -637,6 +669,16 @@ void econet_reset(void)
     EconetFlagFillTimeoutTrigger = 0;
     memset(&last_send_error, 0, sizeof(last_send_error));
 
+    if (ec_sequence == 0)
+        ec_sequence = (unsigned long)time(NULL) << 2;
+    UnackedTxValid = false;
+    EconetRetryTrigger = 0;
+    while (ackedpkts) {
+        struct ACKEDPKT *next = ackedpkts->next;
+        free(ackedpkts);
+        ackedpkts = next;
+    }
+
     // kill anything that was in use
     if (SocketOpen) {
         closesocket(UdpSocket);
@@ -823,6 +865,68 @@ static void econet_tx_copy(int start)
     EconetTx.Pointer = size;
 }
 
+/*
+ * Called before the unicast data packet in EconetTx is sent.  If it is a
+ * retry of the last one, send it with the same handle.
+ */
+static void econet_set_unicast_handle(void)
+{
+    if (UnackedTxValid && EconetRetryTrigger <= EconetCycles)
+        UnackedTxValid = false;     // too late for the Beeb to be retrying it
+    if (UnackedTxValid &&
+        EconetTx.deststn == UnackedTx.deststn &&
+        EconetTx.destnet == UnackedTx.destnet &&
+        EconetTx.ah.port == UnackedTx.ah.port &&
+        EconetTx.ah.cb == UnackedTx.ah.cb &&
+        EconetTx.Pointer == UnackedTx.Pointer &&
+        memcmp(EconetTx.buff, UnackedTx.buff, EconetTx.Pointer) == 0) {
+        EconetTx.ah.handle = UnackedTx.ah.handle;
+        log_debug("Econet(Tx): retry of the last packet, handle %u used again", EconetTx.ah.handle);
+    }
+    else {
+        UnackedTx = EconetTx;
+        UnackedTxValid = true;
+    }
+    EconetRetryTrigger = EconetCycles + EconetRetryTimeout;
+}
+
+static struct ACKEDPKT *econet_find_acked(uint8_t network, uint8_t station)
+{
+    for (struct ACKEDPKT *pkt = ackedpkts; pkt; pkt = pkt->next)
+        if (pkt->network == network && pkt->station == station)
+            return pkt;
+    return NULL;
+}
+
+/* Called when the Beeb has acknowledged the unicast packet in EconetRx. */
+static void econet_set_acked(uint8_t network, uint8_t station)
+{
+    struct ACKEDPKT *pkt = econet_find_acked(network, station);
+    if (!pkt) {
+        if (!(pkt = malloc(sizeof(struct ACKEDPKT)))) {
+            log_error("econet: out of memory for acknowledged packets");
+            return;
+        }
+        pkt->next = ackedpkts;
+        pkt->network = network;
+        pkt->station = station;
+        ackedpkts = pkt;
+    }
+    pkt->port = EconetRx.ah.port;
+    pkt->cb = EconetRx.ah.cb;
+    pkt->handle = EconetRx.ah.handle;
+}
+
+/* True if the packet in EconetRx is one the Beeb has already acknowledged. */
+static bool econet_is_repeat(uint8_t network, uint8_t station)
+{
+    const struct ACKEDPKT *pkt = econet_find_acked(network, station);
+    return pkt && EconetRx.ah.type == AUN_TYPE_UNICAST &&
+           EconetRx.ah.port == pkt->port &&
+           EconetRx.ah.cb == pkt->cb &&
+           EconetRx.ah.handle == pkt->handle;
+}
+
 static void econet_set_wait4idle(const char *dir, const char *reason)
 {
     fourwaystage = FWS_WAIT4IDLE;
@@ -979,6 +1083,14 @@ static void econet_tx_data(void)
                 // OK. Lets do AUN ...
                 // The beeb has given us a packet .. what is it?
                 SendMe = false;
+                if ((fourwaystage == FWS_SCOUTRCVD || fourwaystage == FWS_DATARCVD) && BeebTx.Pointer != 4) {
+                    // Not an ack, so the Beeb is sending a scout of its own.
+                    // Forget the packet we were giving it: it hasn't been
+                    // acknowledged, so the other station will send it again.
+                    log_debug("Econet(Tx): scout from the Beeb instead of an ack, Set FWS_IDLE");
+                    fourwaystage = FWS_IDLE;
+                    Econet4Wtrigger = 0;
+                }
                 switch (fourwaystage) {
                     case FWS_SCACKRCVD:
                         log_debug("Econet(Tx): AUN mode, in state FWS_SCACKRCVD");
@@ -987,6 +1099,7 @@ static void econet_tx_data(void)
                         //CLUDGE WARNING is this a scout sent again immediately?? TODO fix this?!?!
                         if (BeebTx.Pointer != sizeof(BeebTx.eh) || memcmp(BeebTx.buff, BeebTxCopy, sizeof(BeebTx.eh)) != 0) {   // nope
                             econet_tx_copy(4);
+                            econet_set_unicast_handle();
                             fourwaystage = FWS_DATASENT;
                             log_debug("Econet(Tx): Set FWS_DATASENT");
                             SendMe = true;
@@ -1051,6 +1164,7 @@ static void econet_tx_data(void)
                         SendLen = sizeof(EconetRx.ah);
                         EconetTx.ah = EconetRx.ah;
                         EconetTx.ah.type = AUN_TYPE_ACK;
+                        econet_set_acked(AunScoutSrcNet, AunScoutSrcStn);
                         SendMe = true;
                         econet_set_wait4idle("Tx", "final ack sent");
                         break;
@@ -1241,6 +1355,15 @@ static void econet_rx_data(void)
                         if (!foundhost) {   // didn't find it in the table ..
                             BeebRx.BytesInBuffer = 0;       //ignore the packet
                         }
+                        else if (econet_is_repeat(host->network, host->station)) {
+                            // The other station can't have seen our ack.  Send it
+                            // again, but don't give the packet to the Beeb twice.
+                            struct aunhdr ack = EconetRx.ah;
+                            ack.type = AUN_TYPE_ACK;
+                            log_debug("Econet(Rx): repeated packet, handle %u, ack sent again", EconetRx.ah.handle);
+                            econet_sendto(&ack, sizeof(ack), &RecvAddr);
+                            BeebRx.BytesInBuffer = 0;
+                        }
                         else {
                             log_debug("Econet(Rx): Packet was from %02x %02x, type=%u, port=%u, handle=%u", (unsigned int)(host->network), (unsigned int)host->station, EconetRx.ah.type, EconetRx.ah.port, EconetRx.ah.handle);
                             // TODO - many of these copies can use memcpy()
@@ -1300,9 +1423,17 @@ static void econet_rx_data(void)
                                 case FWS_DATASENT:
                                     log_debug("Econet(Rx): received in FWS_DATASENT");
                                     // we sent block of data, awaiting final ack..
+                                    if ((EconetRx.ah.type == AUN_TYPE_ACK || EconetRx.ah.type == AUN_TYPE_NACK) &&
+                                        EconetRx.ah.handle != EconetTx.ah.handle) {
+                                        // An ack for an earlier packet: ignore it and keep waiting.
+                                        log_debug("Econet(Rx): ignored ack for an earlier packet, handle %u", EconetRx.ah.handle);
+                                        BeebRx.BytesInBuffer = 0;
+                                        break;
+                                    }
                                     if (EconetRx.ah.type == AUN_TYPE_ACK || EconetRx.ah.type == AUN_TYPE_NACK) {
                                         // are we expecting a (N)ACK ?
-                                        // TODO check it is a (n)ack for packet we just sent!!, deal with naks!
+                                        // TODO deal with naks!
+                                        UnackedTxValid = false;
                                         // construct a final ack for the beeb
                                         BeebRx.eh.srcstn = host->station;
                                         BeebRx.eh.srcnet = host->network;
@@ -1832,6 +1963,8 @@ void econet_poll(void)
             EconetFlagFillTimeoutTrigger -= LONG_MAX;
         if (Econet4Wtrigger)
             Econet4Wtrigger -= LONG_MAX;
+        if (EconetRetryTrigger)
+            EconetRetryTrigger -= LONG_MAX;
     }
     // Don't poll if failed to init sockets
     if (SocketOpen) {
