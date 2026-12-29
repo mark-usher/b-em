@@ -226,6 +226,7 @@
     <ClInclude Include="debugger.h" />
     <ClInclude Include="debugger_symbols.h" />
     <ClInclude Include="disc.h" />
+    <ClInclude Include="econet.h" />
     <ClInclude Include="fdi.h" />
     <ClInclude Include="fdi2raw.h" />
     <ClInclude Include="fullscreen.h" />
@@ -347,6 +348,7 @@
     <ClCompile Include="debugger.c" />
     <ClCompile Include="debugger_symbols.cpp" />
     <ClCompile Include="disc.c" />
+    <ClCompile Include="econet.c" />
     <ClCompile Include="fdi.c" />
     <ClCompile Include="fdi2raw.c" />
     <ClCompile Include="fullscreen.c" />

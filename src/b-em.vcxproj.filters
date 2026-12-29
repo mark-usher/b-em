@@ -372,6 +372,9 @@
     <ClInclude Include="disc.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="econet.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="pal.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -425,6 +428,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="disc.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="econet.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="fdi2raw.c">

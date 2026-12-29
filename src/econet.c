@@ -1,4 +1,3 @@
-#define _DEBUG
 /*
  * This file is part of B-Em, a BBC Micro Emulator by Sarah Walker
  * and provides support for Econet, Acorn's low-cost network.
@@ -33,8 +32,18 @@
  * Unix-like systems.
  */
 #ifdef WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+typedef u_long in_addr_t;
 #define local_ipaddr(a) (a.S_un.S_addr)
+static int inet_aton(const char *cp, struct in_addr *inp)
+{
+    return inet_pton(AF_INET, cp, inp) == 1;
+}
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -110,7 +119,7 @@ enum fourway {
 
 static enum fourway fourwaystage;
 
-#ifdef _DEBUG
+#ifndef ECONET_NO_DEBUG
 
 static const char fws_names[][10] = {
     "IDLE",
@@ -551,7 +560,7 @@ static void econet_read_netfile(void)
 //---------------------------------------------------------------------------
 //---------------------------------------------------------------------------
 
-#ifdef _DEBUG
+#ifndef ECONET_NO_DEBUG
 
 void econet_adlc_debug(void)
 {
@@ -633,6 +642,18 @@ void econet_reset(void)
     if (!EconetEnabled)
         return;
 
+#ifdef WIN32
+    static bool wsa_started = false;
+    if (!wsa_started) {
+        WSADATA wsaData;
+        if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+            log_error("Econet: Failed to initialise Winsock");
+            return;
+        }
+        wsa_started = true;
+    }
+#endif
+
     // Read in econet.cfg.  Done here so can refresh it on Break.
     econet_read_netfile();
 
@@ -640,15 +661,13 @@ void econet_reset(void)
     // Create a SOCKET for listening for incoming connection requests.
     if ((UdpSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) == INVALID_SOCKET) {
         log_error("Econet: Failed to open listening socket: %s", econet_socket_errstr());
-        WSACleanup();
         return;
     }
 #ifdef WIN32
     unsigned long one = 1;
     if (ioctlsocket(UdpSocket, FIONBIO, &one)) {
         log_error("Econet: Failed to set non-blocking mode on socket: %s", econet_socket_errstr());
-        closesocket(sock);
-        WSACleanup();
+        closesocket(UdpSocket);
         return;
     }
 #else
@@ -690,13 +709,11 @@ void econet_reset(void)
             if (bind(UdpSocket, (SOCKADDR *) & service, sizeof(service)) == SOCKET_ERROR) {
                 log_error("Econet: Failed to bind local address %s:%u: %s", inet_ntoa(service.sin_addr), EconetListenPort, econet_socket_errstr());
                 closesocket(UdpSocket);
-                WSACleanup();
                 return;
             }
         }
         else {
             log_error("Econet: Failed to find station %d in econet.cfg", EconetStationNumber);
-            WSACleanup();
             return;
         }
 
@@ -759,14 +776,12 @@ void econet_reset(void)
                 }
                 if (EconetStationNumber == 0) {
                     log_error("Econet: Failed to find free station/port to bind to");
-                    WSACleanup();
                     return;
                 }
             }
         }
         else {
             log_error("Econet: Failed to resolve local IP address");
-            WSACleanup();
             return;
         }
     }
@@ -778,10 +793,9 @@ void econet_reset(void)
 
     // this call is what allows broadcast packets to be sent:
     int broadcast = 1;
-    if (setsockopt(UdpSocket, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof broadcast) == -1) {
+    if (setsockopt(UdpSocket, SOL_SOCKET, SO_BROADCAST, (const char *)&broadcast, sizeof broadcast) == -1) {
         log_error("Econet: Failed to set socket for broadcasts: %s", econet_socket_errstr());
         closesocket(UdpSocket);
-        WSACleanup();
         return;
     }
     SocketOpen = true;

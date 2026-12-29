@@ -1,4 +1,3 @@
-#define _DEBUG
 /*B-em v2.2 by Tom Walker
   6502/65c02 host CPU emulation*/
 
@@ -559,6 +558,7 @@ static uint32_t do_readmem(uint32_t addr)
         case 0xFEBC:
             if (EconetEnabled)
                 return econet_read_register(addr);
+            break;
 
         case 0xFEC0:
         case 0xFEC4:
